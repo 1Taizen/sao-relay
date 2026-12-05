@@ -1,7 +1,10 @@
 import http from "node:http";
 import { WebSocketServer } from "ws";
 
-const PORT = Number(process.env.PORT || 8765);
+const PORT =
+  process.env.PORT !== undefined && process.env.PORT !== ""
+    ? Number(process.env.PORT)
+    : 8765;
 const MAX_PLAYERS = 4;
 const HEARTBEAT_INTERVAL_MS = 20000;
 const HOST_GRACE_MS = 15000;
@@ -305,5 +308,7 @@ wss.on("connection", (ws) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`[SAO Relay] WebSocket Room Server v2 listening on port ${PORT}`);
+  const addr = server.address();
+  const actualPort = typeof addr === "object" && addr ? addr.port : PORT;
+  console.log(`[SAO Relay] WebSocket Room Server v2 listening on port ${actualPort}`);
 });

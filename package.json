@@ -4,7 +4,8 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "start": "node relay_server.js"
+    "start": "node relay_server.js",
+    "test": "node --test"
   },
   "dependencies": {
     "ws": "^8.18.0"
