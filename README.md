@@ -1,5 +1,7 @@
 # sao-relay (v2)
 
+[![CI](https://github.com/1Taizen/sao-relay/actions/workflows/ci.yml/badge.svg)](https://github.com/1Taizen/sao-relay/actions/workflows/ci.yml)
+
 A lightweight, self-hostable Node.js WebSocket room-code relay server built for small-party indie co-op games (originally built for a Godot 4 3D Action-RPG).
 
 ## Why `sao-relay`?
