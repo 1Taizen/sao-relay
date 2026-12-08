@@ -12,8 +12,9 @@ function getPeerIds(room) {
  * Creates a room manager handling room lifecycle, joins, and host reconnect grace periods.
  *
  * @param {{ maxPlayers: number, hostGraceMs: number }} config
+ * @param {{ roomsCreated: number, hostResumes: number }} [metrics]
  */
-export function createRoomManager(config) {
+export function createRoomManager(config, metrics) {
   /**
    * @type {Map<string, {
    *   hostId: number,
@@ -98,6 +99,7 @@ export function createRoomManager(config) {
       state.joinedCode = requestedCode;
       state.myId = 1;
       const peers = getPeerIds(existingRoom);
+      if (metrics) metrics.hostResumes++;
       sendJson(ws, {
         t: "hosted",
         code: requestedCode,
@@ -127,6 +129,7 @@ export function createRoomManager(config) {
     };
     room.clients.set(1, ws);
     rooms.set(code, room);
+    if (metrics) metrics.roomsCreated++;
     state.joinedCode = code;
     state.myId = 1;
     sendJson(ws, { t: "hosted", code, id: 1, peers: [1], token: hostToken, bin: true, v: 2 });

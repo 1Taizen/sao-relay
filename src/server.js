@@ -1,8 +1,17 @@
 import http from "node:http";
+import { createRequire } from "node:module";
 import { WebSocketServer } from "ws";
 import { loadConfig } from "./config.js";
 import { handleBinaryMessage, handleJsonMessage } from "./protocol.js";
 import { createRoomManager } from "./rooms.js";
+
+const require = createRequire(import.meta.url);
+const { version: PACKAGE_VERSION } = require("../package.json");
+
+function sendJsonResponse(res, statusCode, payload) {
+  res.writeHead(statusCode, { "Content-Type": "application/json; charset=utf-8" });
+  res.end(JSON.stringify(payload));
+}
 
 /**
  * Creates an HTTP + WebSocket relay server instance without binding a port yet.
@@ -11,11 +20,48 @@ import { createRoomManager } from "./rooms.js";
  */
 export function createRelayServer(options = {}) {
   const config = loadConfig(options);
-  const roomManager = createRoomManager(config);
+  const metrics = {
+    roomsCreated: 0,
+    binaryPacketsForwarded: 0,
+    jsonPacketsForwarded: 0,
+    droppedBackpressure: 0,
+    hostResumes: 0,
+  };
+  const roomManager = createRoomManager(config, metrics);
+
+  let wss;
 
   const server = http.createServer((req, res) => {
-    res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
-    res.end(`SAO Aincrad Relay OK (active rooms: ${roomManager.activeCount}, v2)\n`);
+    const pathname = new URL(req.url || "/", "http://localhost").pathname;
+
+    if (pathname === "/") {
+      res.writeHead(200, { "Content-Type": "text/plain; charset=utf-8" });
+      res.end(`SAO Aincrad Relay OK (active rooms: ${roomManager.activeCount}, v2)\n`);
+      return;
+    }
+
+    if (pathname === "/health") {
+      sendJsonResponse(res, 200, {
+        status: "ok",
+        version: PACKAGE_VERSION,
+        uptimeSec: Math.floor(process.uptime()),
+        activeRooms: roomManager.activeCount,
+        activeConnections: wss ? wss.clients.size : 0,
+        memoryMB: Number((process.memoryUsage().rss / (1024 * 1024)).toFixed(2)),
+      });
+      return;
+    }
+
+    if (pathname === "/metrics") {
+      sendJsonResponse(res, 200, {
+        ...metrics,
+        activeRooms: roomManager.activeCount,
+        activeConnections: wss ? wss.clients.size : 0,
+      });
+      return;
+    }
+
+    sendJsonResponse(res, 404, { error: "Not Found" });
   });
 
   // Disable Nagle's algorithm so 20Hz sync packets leave immediately without TCP coalescing delay.
@@ -23,7 +69,7 @@ export function createRelayServer(options = {}) {
     socket.setNoDelay(true);
   });
 
-  const wss = new WebSocketServer({
+  wss = new WebSocketServer({
     server,
     perMessageDeflate: false,
     maxPayload: config.maxPayload,
@@ -58,10 +104,10 @@ export function createRelayServer(options = {}) {
 
     ws.on("message", (raw, isBinary) => {
       if (isBinary) {
-        handleBinaryMessage(ws, raw, state, roomManager, config);
+        handleBinaryMessage(ws, raw, state, roomManager, config, metrics);
         return;
       }
-      handleJsonMessage(ws, raw, state, roomManager, config);
+      handleJsonMessage(ws, raw, state, roomManager, config, metrics);
     });
 
     ws.on("close", () => roomManager.cleanupClient(state, false));
@@ -73,5 +119,6 @@ export function createRelayServer(options = {}) {
     wss,
     config,
     roomManager,
+    metrics,
   };
 }

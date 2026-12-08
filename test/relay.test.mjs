@@ -176,6 +176,22 @@ describe("sao-relay v2 integration tests", () => {
     assert.match(text, /^SAO Aincrad Relay OK \(active rooms: \d+, v2\)/);
   });
 
+  it("GET /health returns JSON status payload", async () => {
+    const res = await fetch(`${baseUrl}/health`);
+    assert.equal(res.status, 200);
+    assert.match(res.headers.get("content-type") || "", /application\/json/);
+    const body = await res.json();
+    assert.equal(body.status, "ok");
+    assert.equal(typeof body.version, "string");
+    assert.ok(body.version.length > 0);
+    assert.equal(typeof body.uptimeSec, "number");
+    assert.ok(body.uptimeSec >= 0);
+    assert.equal(typeof body.activeRooms, "number");
+    assert.equal(typeof body.activeConnections, "number");
+    assert.equal(typeof body.memoryMB, "number");
+    assert.ok(body.memoryMB > 0);
+  });
+
   it("handles room creation, joining up to 4 players, full room, and unknown room", async () => {
     const clients = Array.from({ length: 5 }, () => new TestClient(wsUrl));
     try {
@@ -382,6 +398,68 @@ describe("sao-relay v2 integration tests", () => {
       assert.equal(left.t, "host_left");
     } finally {
       await Promise.all([host.close(), peer.close()]);
+    }
+  });
+
+  it("GET /metrics tracks room, packet, and host resume counters", async () => {
+    const beforeRes = await fetch(`${baseUrl}/metrics`);
+    assert.equal(beforeRes.status, 200);
+    assert.match(beforeRes.headers.get("content-type") || "", /application\/json/);
+    const before = await beforeRes.json();
+    for (const key of [
+      "roomsCreated",
+      "binaryPacketsForwarded",
+      "jsonPacketsForwarded",
+      "droppedBackpressure",
+      "hostResumes",
+      "activeRooms",
+      "activeConnections",
+    ]) {
+      assert.equal(typeof before[key], "number", `expected numeric metric ${key}`);
+    }
+
+    const host = new TestClient(wsUrl);
+    const hostResume = new TestClient(wsUrl);
+    const peer = new TestClient(wsUrl);
+    try {
+      await Promise.all([host.open(), peer.open()]);
+      host.sendJson({ t: "host", code: "5106" });
+      const hosted = await host.nextJson((m) => m.t === "hosted");
+      peer.sendJson({ t: "join", code: "5106" });
+      await peer.nextJson((m) => m.t === "joined");
+
+      const pkt = Buffer.alloc(18);
+      pkt.writeUInt8(1, 0);
+      peer.sendBinary(pkt);
+      await host.nextBinary((b) => b[0] === 1);
+
+      peer.sendJson({ t: "p", pos: [1, 2, 3], yaw: 0.5, coat: false, atk: false });
+      await host.nextJson((m) => m.t === "p");
+
+      peer.sendJson({ t: "hit", dmg: 100, kb: [0, 0, -1] });
+      await host.nextJson((m) => m.t === "hit");
+
+      host.terminate();
+      await peer.nextJson((m) => m.t === "host_reconnecting");
+
+      await hostResume.open();
+      hostResume.sendJson({ t: "host", code: "5106", token: hosted.token });
+      const resumed = await hostResume.nextJson((m) => m.t === "hosted");
+      assert.equal(resumed.resumed, true);
+      await peer.nextJson((m) => m.t === "host_resumed");
+
+      const duringRes = await fetch(`${baseUrl}/metrics`);
+      assert.equal(duringRes.status, 200);
+      const during = await duringRes.json();
+      assert.equal(during.roomsCreated, before.roomsCreated + 1);
+      assert.equal(during.binaryPacketsForwarded, before.binaryPacketsForwarded + 1);
+      assert.equal(during.jsonPacketsForwarded, before.jsonPacketsForwarded + 2);
+      assert.equal(during.hostResumes, before.hostResumes + 1);
+      assert.ok(during.droppedBackpressure >= before.droppedBackpressure);
+      assert.ok(during.activeRooms >= 1);
+      assert.ok(during.activeConnections >= 2);
+    } finally {
+      await Promise.all([hostResume.close(), peer.close()]);
     }
   });
 });

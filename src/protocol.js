@@ -18,12 +18,23 @@ export function sendJson(ws, payload) {
  * @param {Buffer | string} data
  * @param {boolean} isBinary
  * @param {number} maxBufferedBytes
+ * @param {{ binaryPacketsForwarded: number, jsonPacketsForwarded: number, droppedBackpressure: number }} [metrics]
  */
-export function broadcastFrame(room, senderId, data, isBinary, maxBufferedBytes) {
+export function broadcastFrame(room, senderId, data, isBinary, maxBufferedBytes, metrics) {
   const options = isBinary ? { binary: true } : undefined;
   for (const [pid, client] of room.clients.entries()) {
-    if (pid !== senderId && client.readyState === 1 && client.bufferedAmount < maxBufferedBytes) {
-      client.send(data, options);
+    if (pid === senderId || client.readyState !== 1) continue;
+    if (client.bufferedAmount >= maxBufferedBytes) {
+      if (metrics) metrics.droppedBackpressure++;
+      continue;
+    }
+    client.send(data, options);
+    if (metrics) {
+      if (isBinary) {
+        metrics.binaryPacketsForwarded++;
+      } else {
+        metrics.jsonPacketsForwarded++;
+      }
     }
   }
 }
@@ -37,7 +48,7 @@ export function broadcastFrame(room, senderId, data, isBinary, maxBufferedBytes)
  * @param {ReturnType<import("./rooms.js").createRoomManager>} roomManager
  * @param {{ maxClientBufferedBytes: number }} config
  */
-export function handleBinaryMessage(ws, raw, state, roomManager, config) {
+export function handleBinaryMessage(ws, raw, state, roomManager, config, metrics) {
   const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
   if (buf.length < 1) return;
   const type = buf[0];
@@ -63,13 +74,13 @@ export function handleBinaryMessage(ws, raw, state, roomManager, config) {
     out[0] = 1;
     out.writeUInt16LE(state.myId, 1);
     buf.copy(out, 3, 1, 18);
-    broadcastFrame(room, state.myId, out, true, config.maxClientBufferedBytes);
+    broadcastFrame(room, state.myId, out, true, config.maxClientBufferedBytes, metrics);
     return;
   }
 
   // 2: Boss state (22B host -> broadcast verbatim)
   if (type === 2 && state.myId === 1 && buf.length >= 22) {
-    broadcastFrame(room, 1, buf, true, config.maxClientBufferedBytes);
+    broadcastFrame(room, 1, buf, true, config.maxClientBufferedBytes, metrics);
   }
 }
 
@@ -82,7 +93,7 @@ export function handleBinaryMessage(ws, raw, state, roomManager, config) {
  * @param {ReturnType<import("./rooms.js").createRoomManager>} roomManager
  * @param {{ maxClientBufferedBytes: number }} config
  */
-export function handleJsonMessage(ws, raw, state, roomManager, config) {
+export function handleJsonMessage(ws, raw, state, roomManager, config, metrics) {
   let msg;
   try {
     msg = JSON.parse(raw.toString("utf8"));
@@ -122,7 +133,7 @@ export function handleJsonMessage(ws, raw, state, roomManager, config) {
       coat: !!msg.coat,
       atk: !!msg.atk,
     });
-    broadcastFrame(room, state.myId, fwd, false, config.maxClientBufferedBytes);
+    broadcastFrame(room, state.myId, fwd, false, config.maxClientBufferedBytes, metrics);
   } else if (t === "b" && state.myId === 1) {
     const fwd = JSON.stringify({
       t: "b",
@@ -132,11 +143,12 @@ export function handleJsonMessage(ws, raw, state, roomManager, config) {
       p2: !!msg.p2,
       d: !!msg.d,
     });
-    broadcastFrame(room, 1, fwd, false, config.maxClientBufferedBytes);
+    broadcastFrame(room, 1, fwd, false, config.maxClientBufferedBytes, metrics);
   } else if (t === "hit") {
     const hostWs = room.clients.get(1);
     if (hostWs && hostWs.readyState === 1) {
       hostWs.send(JSON.stringify({ t: "hit", dmg: msg.dmg, kb: msg.kb }));
+      if (metrics) metrics.jsonPacketsForwarded++;
     }
   }
 }
