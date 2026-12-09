@@ -4,6 +4,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import WebSocket from "ws";
+import { createRelayServer } from "../src/server.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = join(__dirname, "..", "relay_server.js");
@@ -460,6 +461,127 @@ describe("sao-relay v2 integration tests", () => {
       assert.ok(during.activeConnections >= 2);
     } finally {
       await Promise.all([hostResume.close(), peer.close()]);
+    }
+  });
+});
+
+describe("sao-relay v2 security guards", () => {
+  async function startTestServer(options) {
+    const { server, wss } = createRelayServer({ port: 0, ...options });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const wsUrl = `ws://127.0.0.1:${addr.port}`;
+    const stop = async () => {
+      for (const client of wss.clients) {
+        client.terminate();
+      }
+      await new Promise((resolve) => wss.close(resolve));
+      await new Promise((resolve) => server.close(resolve));
+    };
+    return { wsUrl, stop };
+  }
+
+  it("enforces MAX_CONN_PER_IP and frees slots on disconnect", async () => {
+    const { wsUrl, stop } = await startTestServer({ maxConnPerIp: 2 });
+    const c1 = new TestClient(wsUrl);
+    const c2 = new TestClient(wsUrl);
+    let c3;
+    let c4;
+    try {
+      await Promise.all([c1.open(), c2.open()]);
+
+      c3 = new TestClient(wsUrl);
+      const closedPromise = new Promise((resolve) => {
+        c3.ws.once("close", (code) => resolve(code));
+      });
+      await c3.open();
+      const err = await c3.nextJson((m) => m.t === "error");
+      assert.match(err.msg, /連線數已達上限/);
+      assert.equal(await closedPromise, 1008);
+
+      await c1.close();
+      c4 = new TestClient(wsUrl);
+      await c4.open();
+      c4.sendJson({ t: "host", code: "6001" });
+      const hosted = await c4.nextJson((m) => m.t === "hosted");
+      assert.equal(hosted.code, "6001");
+    } finally {
+      await Promise.all([c1.close(), c2.close(), c3?.close(), c4?.close()]);
+      await stop();
+    }
+  });
+
+  it("enforces MAX_MSG_PER_SEC without blocking normal traffic", async () => {
+    const { wsUrl, stop } = await startTestServer({ maxMsgPerSec: 5 });
+    const client = new TestClient(wsUrl);
+    try {
+      await client.open();
+      const closedPromise = new Promise((resolve) => {
+        client.ws.once("close", (code) => resolve(code));
+      });
+
+      const ping = Buffer.alloc(5);
+      ping.writeUInt8(3, 0);
+      for (let i = 0; i < 5; i++) {
+        ping.writeUInt32LE(i + 1, 1);
+        client.sendBinary(ping);
+      }
+      for (let i = 0; i < 5; i++) {
+        const pong = await client.nextBinary((b) => b[0] === 4);
+        assert.equal(pong.readUInt32LE(1), i + 1);
+      }
+
+      // 6th message within the same 1s window triggers rate limit
+      ping.writeUInt32LE(6, 1);
+      client.sendBinary(ping);
+      const err = await client.nextJson((m) => m.t === "error");
+      assert.match(err.msg, /頻繁/);
+      assert.equal(await closedPromise, 1008);
+    } finally {
+      await client.close();
+      await stop();
+    }
+  });
+
+  it("enforces MAX_ROOMS limit", async () => {
+    const { wsUrl, stop } = await startTestServer({ maxRooms: 2 });
+    const h1 = new TestClient(wsUrl);
+    const h2 = new TestClient(wsUrl);
+    const h3 = new TestClient(wsUrl);
+    try {
+      await Promise.all([h1.open(), h2.open(), h3.open()]);
+      h1.sendJson({ t: "host", code: "6101" });
+      await h1.nextJson((m) => m.t === "hosted");
+
+      h2.sendJson({ t: "host", code: "6102" });
+      await h2.nextJson((m) => m.t === "hosted");
+
+      h3.sendJson({ t: "host", code: "6103" });
+      const err = await h3.nextJson((m) => m.t === "error");
+      assert.match(err.msg, /房間數已達上限/);
+    } finally {
+      await Promise.all([h1.close(), h2.close(), h3.close()]);
+      await stop();
+    }
+  });
+
+  it("throttles repeated failed join attempts", async () => {
+    const { wsUrl, stop } = await startTestServer({ joinMaxAttempts: 3, joinWindowMs: 5000 });
+    const client = new TestClient(wsUrl);
+    try {
+      await client.open();
+      for (let i = 0; i < 3; i++) {
+        client.sendJson({ t: "join", code: `900${i}` });
+        const err = await client.nextJson((m) => m.t === "error");
+        assert.match(err.msg, /找不到房號/);
+      }
+
+      client.sendJson({ t: "join", code: "9009" });
+      const throttled = await client.nextJson((m) => m.t === "error");
+      assert.match(throttled.msg, /嘗試加入過於頻繁/);
+    } finally {
+      await client.close();
+      await stop();
     }
   });
 });

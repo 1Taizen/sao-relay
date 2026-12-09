@@ -11,7 +11,7 @@ function getPeerIds(room) {
 /**
  * Creates a room manager handling room lifecycle, joins, and host reconnect grace periods.
  *
- * @param {{ maxPlayers: number, hostGraceMs: number }} config
+ * @param {{ maxPlayers: number, maxRooms: number, hostGraceMs: number, joinMaxAttempts: number, joinWindowMs: number }} config
  * @param {{ roomsCreated: number, hostResumes: number }} [metrics]
  */
 export function createRoomManager(config, metrics) {
@@ -25,6 +25,8 @@ export function createRoomManager(config, metrics) {
    * }>}
    */
   const rooms = new Map();
+  /** @type {Map<string, { count: number, resetAt: number }>} */
+  const joinAttempts = new Map();
 
   function generateCode() {
     for (let i = 0; i < 64; i++) {
@@ -118,6 +120,11 @@ export function createRoomManager(config, metrics) {
       return;
     }
 
+    if (config.maxRooms > 0 && rooms.size >= config.maxRooms) {
+      sendJson(ws, { t: "error", msg: "伺服器房間數已達上限，請稍後再試" });
+      return;
+    }
+
     const code = requestedCode && !rooms.has(requestedCode) ? requestedCode : generateCode();
     const hostToken = generateToken();
     const room = {
@@ -135,10 +142,38 @@ export function createRoomManager(config, metrics) {
     sendJson(ws, { t: "hosted", code, id: 1, peers: [1], token: hostToken, bin: true, v: 2 });
   }
 
+  function isJoinThrottled(ip) {
+    if (!ip || config.joinMaxAttempts <= 0) return false;
+    const now = Date.now();
+    const entry = joinAttempts.get(ip);
+    if (!entry) return false;
+    if (now >= entry.resetAt) {
+      joinAttempts.delete(ip);
+      return false;
+    }
+    return entry.count >= config.joinMaxAttempts;
+  }
+
+  function recordFailedJoin(ip) {
+    if (!ip || config.joinMaxAttempts <= 0) return;
+    const now = Date.now();
+    const entry = joinAttempts.get(ip);
+    if (!entry || now >= entry.resetAt) {
+      joinAttempts.set(ip, { count: 1, resetAt: now + config.joinWindowMs });
+    } else {
+      entry.count++;
+    }
+  }
+
   function joinRoom(ws, state, code) {
     cleanupClient(state, true);
+    if (isJoinThrottled(state.ip)) {
+      sendJson(ws, { t: "error", msg: "嘗試加入過於頻繁，請稍後再試" });
+      return;
+    }
     const room = rooms.get(code);
     if (!room) {
+      recordFailedJoin(state.ip);
       sendJson(ws, { t: "error", msg: `找不到房號 ${code}` });
       return;
     }

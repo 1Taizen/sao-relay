@@ -2,8 +2,16 @@ import http from "node:http";
 import { createRequire } from "node:module";
 import { WebSocketServer } from "ws";
 import { loadConfig } from "./config.js";
-import { handleBinaryMessage, handleJsonMessage } from "./protocol.js";
+import { handleBinaryMessage, handleJsonMessage, sendJson } from "./protocol.js";
 import { createRoomManager } from "./rooms.js";
+
+function getClientIp(req) {
+  const forwarded = req.headers["x-forwarded-for"];
+  if (typeof forwarded === "string" && forwarded.trim() !== "") {
+    return forwarded.split(",")[0].trim();
+  }
+  return req.socket?.remoteAddress || "unknown";
+}
 
 const require = createRequire(import.meta.url);
 const { version: PACKAGE_VERSION } = require("../package.json");
@@ -28,6 +36,8 @@ export function createRelayServer(options = {}) {
     hostResumes: 0,
   };
   const roomManager = createRoomManager(config, metrics);
+  /** @type {Map<string, number>} */
+  const ipConnections = new Map();
 
   let wss;
 
@@ -91,7 +101,16 @@ export function createRelayServer(options = {}) {
     roomManager.clearAllTimers();
   });
 
-  wss.on("connection", (ws) => {
+  wss.on("connection", (ws, req) => {
+    const ip = getClientIp(req);
+    const activeFromIp = ipConnections.get(ip) || 0;
+    if (config.maxConnPerIp > 0 && activeFromIp >= config.maxConnPerIp) {
+      sendJson(ws, { t: "error", msg: "連線數已達上限，請稍後再試" });
+      ws.close(1008, "Too many connections from IP");
+      return;
+    }
+    ipConnections.set(ip, activeFromIp + 1);
+
     ws.isAlive = true;
     ws.on("pong", () => {
       ws.isAlive = true;
@@ -100,9 +119,27 @@ export function createRelayServer(options = {}) {
     const state = {
       joinedCode: null,
       myId: 0,
+      ip,
+      msgWindowStart: Date.now(),
+      msgCount: 0,
     };
 
     ws.on("message", (raw, isBinary) => {
+      if (config.maxMsgPerSec > 0) {
+        const now = Date.now();
+        if (now - state.msgWindowStart >= 1000) {
+          state.msgWindowStart = now;
+          state.msgCount = 1;
+        } else {
+          state.msgCount++;
+          if (state.msgCount > config.maxMsgPerSec) {
+            sendJson(ws, { t: "error", msg: "訊息發送過於頻繁" });
+            ws.close(1008, "Rate limit exceeded");
+            return;
+          }
+        }
+      }
+
       if (isBinary) {
         handleBinaryMessage(ws, raw, state, roomManager, config, metrics);
         return;
@@ -110,8 +147,22 @@ export function createRelayServer(options = {}) {
       handleJsonMessage(ws, raw, state, roomManager, config, metrics);
     });
 
-    ws.on("close", () => roomManager.cleanupClient(state, false));
-    ws.on("error", () => roomManager.cleanupClient(state, false));
+    let cleaned = false;
+    const onDisconnect = () => {
+      if (!cleaned) {
+        cleaned = true;
+        const count = ipConnections.get(ip) || 0;
+        if (count <= 1) {
+          ipConnections.delete(ip);
+        } else {
+          ipConnections.set(ip, count - 1);
+        }
+      }
+      roomManager.cleanupClient(state, false);
+    };
+
+    ws.on("close", onDisconnect);
+    ws.on("error", onDisconnect);
   });
 
   return {

@@ -4,11 +4,23 @@
 export const DEFAULT_CONFIG = Object.freeze({
   port: 8765,
   maxPlayers: 4,
+  maxRooms: 500,
+  maxConnPerIp: 20,
+  maxMsgPerSec: 120,
+  joinMaxAttempts: 10,
+  joinWindowMs: 10000,
   heartbeatIntervalMs: 20000,
   hostGraceMs: 15000,
   maxClientBufferedBytes: 16384,
   maxPayload: 4096,
 });
+
+function readNumberEnv(name, fallback) {
+  const raw = process.env[name];
+  if (raw === undefined || raw === "") return fallback;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : fallback;
+}
 
 /**
  * Loads server configuration from environment variables and explicit overrides.
@@ -16,24 +28,20 @@ export const DEFAULT_CONFIG = Object.freeze({
  * @param {Partial<typeof DEFAULT_CONFIG>} [overrides]
  */
 export function loadConfig(overrides = {}) {
-  const envPort =
-    process.env.PORT !== undefined && process.env.PORT !== ""
-      ? Number(process.env.PORT)
-      : DEFAULT_CONFIG.port;
+  const pick = (key, envName) =>
+    overrides[key] !== undefined ? overrides[key] : readNumberEnv(envName, DEFAULT_CONFIG[key]);
 
   return {
-    port: overrides.port !== undefined ? overrides.port : envPort,
-    maxPlayers: overrides.maxPlayers !== undefined ? overrides.maxPlayers : DEFAULT_CONFIG.maxPlayers,
-    heartbeatIntervalMs:
-      overrides.heartbeatIntervalMs !== undefined
-        ? overrides.heartbeatIntervalMs
-        : DEFAULT_CONFIG.heartbeatIntervalMs,
-    hostGraceMs:
-      overrides.hostGraceMs !== undefined ? overrides.hostGraceMs : DEFAULT_CONFIG.hostGraceMs,
-    maxClientBufferedBytes:
-      overrides.maxClientBufferedBytes !== undefined
-        ? overrides.maxClientBufferedBytes
-        : DEFAULT_CONFIG.maxClientBufferedBytes,
-    maxPayload: overrides.maxPayload !== undefined ? overrides.maxPayload : DEFAULT_CONFIG.maxPayload,
+    port: pick("port", "PORT"),
+    maxPlayers: pick("maxPlayers", "MAX_PLAYERS"),
+    maxRooms: pick("maxRooms", "MAX_ROOMS"),
+    maxConnPerIp: pick("maxConnPerIp", "MAX_CONN_PER_IP"),
+    maxMsgPerSec: pick("maxMsgPerSec", "MAX_MSG_PER_SEC"),
+    joinMaxAttempts: pick("joinMaxAttempts", "JOIN_MAX_ATTEMPTS"),
+    joinWindowMs: pick("joinWindowMs", "JOIN_WINDOW_MS"),
+    heartbeatIntervalMs: pick("heartbeatIntervalMs", "HEARTBEAT_INTERVAL_MS"),
+    hostGraceMs: pick("hostGraceMs", "HOST_GRACE_MS"),
+    maxClientBufferedBytes: pick("maxClientBufferedBytes", "MAX_CLIENT_BUFFERED_BYTES"),
+    maxPayload: pick("maxPayload", "MAX_PAYLOAD"),
   };
 }
