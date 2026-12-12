@@ -83,6 +83,18 @@ export function createRelayServer(options = {}) {
     server,
     perMessageDeflate: false,
     maxPayload: config.maxPayload,
+    verifyClient: (info, done) => {
+      if (config.allowedOrigins.length === 0 || config.allowedOrigins.includes("*")) {
+        done(true);
+        return;
+      }
+      const origin = info.req.headers.origin;
+      if (origin && config.allowedOrigins.includes(origin)) {
+        done(true);
+        return;
+      }
+      done(false, 403, "Forbidden Origin");
+    },
   });
 
   const heartbeatTimer = setInterval(() => {
@@ -165,11 +177,51 @@ export function createRelayServer(options = {}) {
     ws.on("error", onDisconnect);
   });
 
+  let shutdownPromise = null;
+
+  /**
+   * Gracefully notifies connected clients, clears timers, and closes WebSocket and HTTP servers.
+   *
+   * @param {string} [reason]
+   */
+  function shutdown(reason = "server_shutdown") {
+    if (shutdownPromise) return shutdownPromise;
+
+    shutdownPromise = (async () => {
+      clearInterval(heartbeatTimer);
+      roomManager.clearAllTimers();
+
+      for (const client of wss.clients) {
+        sendJson(client, { t: "server_shutdown", reason });
+        if (client.readyState === 1 || client.readyState === 0) {
+          client.close(1001, "Server shutting down");
+        }
+      }
+
+      const forceCloseTimer = setTimeout(() => {
+        for (const client of wss.clients) {
+          client.terminate();
+        }
+      }, 1000);
+      forceCloseTimer.unref?.();
+
+      await new Promise((resolve) => wss.close(() => resolve()));
+      clearTimeout(forceCloseTimer);
+
+      if (server.listening) {
+        await new Promise((resolve) => server.close(() => resolve()));
+      }
+    })();
+
+    return shutdownPromise;
+  }
+
   return {
     server,
     wss,
     config,
     roomManager,
     metrics,
+    shutdown,
   };
 }

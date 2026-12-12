@@ -13,6 +13,7 @@ export const DEFAULT_CONFIG = Object.freeze({
   hostGraceMs: 15000,
   maxClientBufferedBytes: 16384,
   maxPayload: 4096,
+  allowedOrigins: [],
 });
 
 function readNumberEnv(name, fallback) {
@@ -20,6 +21,19 @@ function readNumberEnv(name, fallback) {
   if (raw === undefined || raw === "") return fallback;
   const num = Number(raw);
   return Number.isFinite(num) ? num : fallback;
+}
+
+function parseAllowedOrigins(raw) {
+  if (Array.isArray(raw)) {
+    return raw.map((s) => String(s).trim()).filter(Boolean);
+  }
+  if (typeof raw === "string") {
+    return raw
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+  return [];
 }
 
 /**
@@ -30,6 +44,11 @@ function readNumberEnv(name, fallback) {
 export function loadConfig(overrides = {}) {
   const pick = (key, envName) =>
     overrides[key] !== undefined ? overrides[key] : readNumberEnv(envName, DEFAULT_CONFIG[key]);
+
+  const allowedOrigins =
+    overrides.allowedOrigins !== undefined
+      ? parseAllowedOrigins(overrides.allowedOrigins)
+      : parseAllowedOrigins(process.env.ALLOWED_ORIGINS);
 
   return {
     port: pick("port", "PORT"),
@@ -43,5 +62,6 @@ export function loadConfig(overrides = {}) {
     hostGraceMs: pick("hostGraceMs", "HOST_GRACE_MS"),
     maxClientBufferedBytes: pick("maxClientBufferedBytes", "MAX_CLIENT_BUFFERED_BYTES"),
     maxPayload: pick("maxPayload", "MAX_PAYLOAD"),
+    allowedOrigins,
   };
 }

@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, join } from "node:path";
 import WebSocket from "ws";
 import { createRelayServer } from "../src/server.js";
+import { loadConfig } from "../src/config.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = join(__dirname, "..", "relay_server.js");
@@ -582,6 +583,121 @@ describe("sao-relay v2 security guards", () => {
     } finally {
       await client.close();
       await stop();
+    }
+  });
+});
+
+describe("sao-relay v2 ops config & graceful shutdown", () => {
+  it("loads custom environment config options", () => {
+    const keys = [
+      "PORT",
+      "MAX_PLAYERS",
+      "MAX_ROOMS",
+      "HEARTBEAT_INTERVAL_MS",
+      "HOST_GRACE_MS",
+      "MAX_CLIENT_BUFFERED_BYTES",
+      "ALLOWED_ORIGINS",
+    ];
+    const saved = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+    try {
+      process.env.PORT = "9900";
+      process.env.MAX_PLAYERS = "6";
+      process.env.MAX_ROOMS = "42";
+      process.env.HEARTBEAT_INTERVAL_MS = "10000";
+      process.env.HOST_GRACE_MS = "5000";
+      process.env.MAX_CLIENT_BUFFERED_BYTES = "32768";
+      process.env.ALLOWED_ORIGINS = "https://game.example.com, http://localhost:3000";
+
+      const cfg = loadConfig();
+      assert.equal(cfg.port, 9900);
+      assert.equal(cfg.maxPlayers, 6);
+      assert.equal(cfg.maxRooms, 42);
+      assert.equal(cfg.heartbeatIntervalMs, 10000);
+      assert.equal(cfg.hostGraceMs, 5000);
+      assert.equal(cfg.maxClientBufferedBytes, 32768);
+      assert.deepEqual(cfg.allowedOrigins, ["https://game.example.com", "http://localhost:3000"]);
+    } finally {
+      for (const k of keys) {
+        if (saved[k] === undefined) {
+          delete process.env[k];
+        } else {
+          process.env[k] = saved[k];
+        }
+      }
+    }
+  });
+
+  it("enforces ALLOWED_ORIGINS when configured", async () => {
+    const { server, shutdown } = createRelayServer({
+      port: 0,
+      allowedOrigins: ["https://allowed.example.com"],
+    });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const wsUrl = `ws://127.0.0.1:${addr.port}`;
+
+    try {
+      await assert.rejects(
+        () =>
+          new Promise((resolve, reject) => {
+            const ws = new WebSocket(wsUrl, { headers: { Origin: "https://evil.example.com" } });
+            ws.once("open", () => {
+              ws.close();
+              resolve();
+            });
+            ws.once("unexpected-response", (_req, res) => {
+              reject(new Error(`HTTP ${res.statusCode}`));
+            });
+            ws.once("error", reject);
+          }),
+        /HTTP 403/
+      );
+
+      await new Promise((resolve, reject) => {
+        const ws = new WebSocket(wsUrl, { headers: { Origin: "https://allowed.example.com" } });
+        ws.once("open", () => {
+          ws.close();
+          resolve();
+        });
+        ws.once("error", reject);
+      });
+    } finally {
+      await shutdown();
+    }
+  });
+
+  it("notifies clients, clears timers, and closes servers on graceful shutdown", async () => {
+    const { server, shutdown } = createRelayServer({ port: 0, hostGraceMs: 10000 });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    const wsUrl = `ws://127.0.0.1:${addr.port}`;
+
+    const host = new TestClient(wsUrl);
+    const peer = new TestClient(wsUrl);
+    try {
+      await Promise.all([host.open(), peer.open()]);
+      host.sendJson({ t: "host", code: "7001" });
+      await host.nextJson((m) => m.t === "hosted");
+      peer.sendJson({ t: "join", code: "7001" });
+      await peer.nextJson((m) => m.t === "joined");
+
+      // Trigger an active hostGraceTimer so shutdown must clear it cleanly
+      host.terminate();
+      await peer.nextJson((m) => m.t === "host_reconnecting");
+
+      const peerClosed = new Promise((resolve) => {
+        peer.ws.once("close", (code) => resolve(code));
+      });
+
+      await shutdown("SIGTERM");
+
+      const notice = await peer.nextJson((m) => m.t === "server_shutdown");
+      assert.equal(notice.reason, "SIGTERM");
+      assert.equal(await peerClosed, 1001);
+      assert.equal(server.listening, false);
+    } finally {
+      await Promise.all([host.close(), peer.close()]);
+      await shutdown();
     }
   });
 });
